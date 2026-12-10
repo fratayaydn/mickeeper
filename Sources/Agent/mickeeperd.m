@@ -50,6 +50,7 @@ static NSString *gWatchedUID;                           // and, looked up once, 
 static NSArray<NSNumber *> *gWatchedElements;           // each CoreAudio call is a round trip to coreaudiod
 static AudioObjectPropertyListenerBlock gLevelListener;
 static dispatch_source_t gBundleWatch;
+static BOOL gBundleMoving;  // appMoved is waiting for the old path; ignore further bundle events
 static char gExecutable[PATH_MAX];
 
 #pragma mark - CoreAudio helpers
@@ -408,16 +409,8 @@ static AppMoveAction appMoveAction(BOOL oldPathRestored, NSString *currentBundle
 
 // An update restores the old path within moments: restart so launchd starts the new agent. A move keeps the
 // descriptor watch on the same bundle. Only removal or a move to the Trash removes the login items.
-static void appMoved(void) {
-    BOOL restored = NO;
-    for (int i = 0; i < 10; i++) {
-        sleep(1);
-        struct stat st;
-        if (stat(gExecutable, &st) == 0) {
-            restored = YES;
-            break;
-        }
-    }
+static void appMoveFinished(BOOL restored) {
+    gBundleMoving = NO;
     char path[PATH_MAX];
     struct stat st;
     NSString *currentBundlePath = nil;
@@ -438,6 +431,25 @@ static void appMoved(void) {
     DIAG(@"MicKeeper.app was removed, exiting");
     unregisterLoginItem();  // launchd may stop us right here
     exit(0);
+}
+
+// Wait for the old path off the main queue, so the level and device listeners keep running meanwhile.
+static void appMoved(void) {
+    if (gBundleMoving) return;
+    gBundleMoving = YES;
+    NSString *executable = @(gExecutable);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        BOOL restored = NO;
+        for (int i = 0; i < 10; i++) {
+            sleep(1);
+            struct stat st;
+            if (stat(executable.fileSystemRepresentation, &st) == 0) {
+                restored = YES;
+                break;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ appMoveFinished(restored); });
+    });
 }
 
 // Watch the app bundle through the kernel's event queue: no polling, no wakeups until it moves.
